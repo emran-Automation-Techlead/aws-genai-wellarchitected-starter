@@ -1,9 +1,21 @@
 # Ingestion module
-# Pillar: Operational Excellence — ingestion is event-driven and the knowledge-base
-# sync is automatic, so "add a document" never means a manual run-book step.
+# Pillar: Operational Excellence. Document changes in S3 start a Knowledge Base
+# sync, so there is no manual re-index step.
 
-data "aws_caller_identity" "current" {}
-data "aws_region" "current" {}
+locals {
+  function_name = "${var.name_prefix}-kb-sync"
+}
+
+data "archive_file" "handler" {
+  type        = "zip"
+  source_file = "${path.module}/lambda_src/handler.py"
+  output_path = "${path.module}/build/handler.zip"
+}
+
+resource "aws_cloudwatch_log_group" "lambda" {
+  name              = "/aws/lambda/${local.function_name}"
+  retention_in_days = 30
+}
 
 resource "aws_iam_role" "ingestion_lambda" {
   name = "${var.name_prefix}-ingestion-role"
@@ -16,12 +28,9 @@ resource "aws_iam_role" "ingestion_lambda" {
       Action    = "sts:AssumeRole"
     }]
   })
-
-  tags = var.tags
 }
 
-# Least-privilege: start/sync this knowledge base's ingestion job only — no
-# wildcard Bedrock permissions (Security pillar).
+# Least privilege: start a sync on one knowledge base and write its own logs.
 resource "aws_iam_role_policy" "ingestion_lambda" {
   name = "${var.name_prefix}-ingestion-policy"
   role = aws_iam_role.ingestion_lambda.id
@@ -31,54 +40,36 @@ resource "aws_iam_role_policy" "ingestion_lambda" {
     Statement = [
       {
         Effect   = "Allow"
-        Action   = ["bedrock:StartIngestionJob", "bedrock:GetIngestionJob"]
-        Resource = "arn:aws:bedrock:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:knowledge-base/${var.knowledge_base_id}"
+        Action   = ["bedrock:StartIngestionJob"]
+        Resource = var.knowledge_base_arn
       },
       {
         Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:ListBucket"]
-        Resource = [var.documents_bucket_arn, "${var.documents_bucket_arn}/*"]
-      },
-      {
-        Effect   = "Allow"
-        Action   = ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"]
-        Resource = "arn:aws:logs:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:*"
+        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+        Resource = "${aws_cloudwatch_log_group.lambda.arn}:*"
       }
     ]
   })
 }
 
 resource "aws_lambda_function" "sync_knowledge_base" {
-  function_name = "${var.name_prefix}-kb-sync"
-  role          = aws_iam_role.ingestion_lambda.arn
-  runtime       = "python3.12"
-  handler       = "handler.lambda_handler"
-  timeout       = 60
-  memory_size   = 256
-
-  # Placeholder zip: the real build pipeline packages app/lambda/handler.py.
-  # Kept as a tracked stub so `terraform plan` is meaningful without a build step.
-  filename         = "${path.module}/handler_stub.zip"
-  source_code_hash = filebase64sha256("${path.module}/handler_stub.zip")
+  function_name    = local.function_name
+  role             = aws_iam_role.ingestion_lambda.arn
+  runtime          = "python3.12"
+  handler          = "handler.lambda_handler"
+  timeout          = 60
+  memory_size      = 128
+  filename         = data.archive_file.handler.output_path
+  source_code_hash = data.archive_file.handler.output_base64sha256
 
   environment {
     variables = {
       KNOWLEDGE_BASE_ID = var.knowledge_base_id
+      DATA_SOURCE_ID    = var.data_source_id
     }
   }
 
-  tags = var.tags
-}
-
-resource "aws_s3_bucket_notification" "documents_uploaded" {
-  bucket = replace(var.documents_bucket_arn, "arn:aws:s3:::", "")
-
-  lambda_function {
-    lambda_function_arn = aws_lambda_function.sync_knowledge_base.arn
-    events               = ["s3:ObjectCreated:*"]
-  }
-
-  depends_on = [aws_lambda_permission.allow_s3]
+  depends_on = [aws_cloudwatch_log_group.lambda, aws_iam_role_policy.ingestion_lambda]
 }
 
 resource "aws_lambda_permission" "allow_s3" {
@@ -87,4 +78,15 @@ resource "aws_lambda_permission" "allow_s3" {
   function_name = aws_lambda_function.sync_knowledge_base.function_name
   principal     = "s3.amazonaws.com"
   source_arn    = var.documents_bucket_arn
+}
+
+resource "aws_s3_bucket_notification" "documents_changed" {
+  bucket = var.documents_bucket_id
+
+  lambda_function {
+    lambda_function_arn = aws_lambda_function.sync_knowledge_base.arn
+    events              = ["s3:ObjectCreated:*", "s3:ObjectRemoved:*"]
+  }
+
+  depends_on = [aws_lambda_permission.allow_s3]
 }

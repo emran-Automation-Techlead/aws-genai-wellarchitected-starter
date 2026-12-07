@@ -1,32 +1,25 @@
 # Well-Architected mapping
 
-Every Terraform module and a handful of application-layer decisions, mapped to the
-pillar they serve. Written to be walked through on a call with a customer during
-technical discovery — it's the same table whether the audience is an engineer or
-a finance stakeholder.
+Decisions in this repository mapped to the pillar they serve, for use in a technical
+discovery conversation.
 
 | Pillar | Decision | Where |
 | --- | --- | --- |
-| **Security** | No public ingress; Bedrock/S3 traffic stays on the AWS network via VPC interface/gateway endpoints | `terraform/modules/networking` |
-| **Security** | Least-privilege IAM: the Knowledge Base role reads only its own S3 bucket and queries only its own vector collection; the ingestion Lambda can start/get ingestion jobs for one Knowledge Base only | `terraform/modules/knowledge_base`, `terraform/modules/ingestion` |
-| **Security / Responsible AI** | Bedrock Guardrail: PII anonymization/blocking, denied-topic filtering (legal advice, prompt injection), contextual grounding + relevance thresholds | `terraform/modules/guardrails`, mirrored client-side in `app/guardrails.py` |
-| **Security** | S3 bucket: versioning, SSE-KMS encryption, all public access blocked | `terraform/modules/knowledge_base` |
-| **Reliability** | Private subnets across 2 Availability Zones; OpenSearch Serverless scales without a single point of failure | `terraform/modules/networking`, `terraform/modules/knowledge_base` |
-| **Performance Efficiency** | Serverless vector store (OpenSearch Serverless) — no cluster to size before the first real workload is known; on-demand Bedrock by default, provisioned throughput only once volume justifies it | `terraform/modules/knowledge_base`, `variables.tf` (`enable_provisioned_throughput`) |
-| **Operational Excellence** | Event-driven ingestion: an S3 upload triggers a Lambda that starts the Knowledge Base sync automatically — no manual re-index step | `terraform/modules/ingestion` |
-| **Operational Excellence** | CloudWatch dashboards (invocation volume/latency, guardrail interventions) and alarms (Bedrock throttling) wired up before go-live | `terraform/modules/observability` |
-| **Operational Excellence** | Offline evaluation harness (grounding, abstention, injection screening) runnable without AWS credentials, so regressions are caught before they reach a live Bedrock Guardrail | `app/eval/offline_tests.py` |
-| **Cost Optimization** | AWS Budget with an 80%-forecasted and 100%-actual alert; this is the one artifact that gets read out loud in a finance-stakeholder conversation | `terraform/modules/finops` |
-| **Cost Optimization** | S3 lifecycle rules: Standard → Standard-IA at 90 days → Glacier at 365 days; non-current versions expire at 180 days | `terraform/modules/finops` |
-| **Cost Optimization** | On-demand Bedrock is the default; provisioned throughput is an explicit, documented trade-off, not the starting point | `terraform/variables.tf` |
+| Operational Excellence | Document changes start a Knowledge Base sync automatically | `terraform/modules/ingestion` |
+| Operational Excellence | Dashboard plus alarms for model throttling and sync failures | `terraform/modules/observability` |
+| Operational Excellence | Tests and Terraform checks run on every push | `.github/workflows/ci.yml` |
+| Security | Each IAM role is limited to the resources it uses | `modules/knowledge_base`, `modules/ingestion` |
+| Security | KMS encryption, versioning, TLS-only policy, public access blocked | `modules/knowledge_base` |
+| Security | Guardrail for prompt attacks, PII and denied topics | `modules/guardrails` |
+| Security | Optional private path to Bedrock | `modules/networking` |
+| Reliability | Managed, serverless services; failed sync events are retried | `modules/ingestion` |
+| Reliability | The whole stack can be recreated from code | `terraform/` |
+| Performance Efficiency | Model is a variable, so it can be matched to the task | `terraform/variables.tf` |
+| Performance Efficiency | Managed retrieval with 1024-dimension embeddings | `modules/knowledge_base` |
+| Cost Optimization | No always-on compute by default; on-demand model pricing | whole stack |
+| Cost Optimization | Budget alerts at 80% forecast and 100% actual spend | `modules/finops` |
+| Cost Optimization | Standard-IA after 90 days; old versions expire after 180 | `modules/finops` |
+| Sustainability | Serverless services avoid idle capacity | whole stack |
 
-## What this mapping is for
-
-A Well-Architected review done *after* a workload ships finds problems the
-customer now has to retrofit. Walking this table during discovery — before a
-single resource is created — turns the same checklist into the thing that scopes
-the engagement: which pillar matters most to this customer, what it will cost to
-satisfy it, and where the PoV can intentionally cut a corner (e.g., skip
-provisioned throughput until volume is proven) versus where it shouldn't
-(guardrails, least-privilege IAM, encryption — none of which are optional, even
-in a two-week PoV).
+Responsible AI cuts across the pillars: answers must be grounded and cited, and the
+system says when it cannot answer.

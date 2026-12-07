@@ -1,14 +1,24 @@
 # Knowledge Base module
-# Pillar: Performance Efficiency — right-sized, serverless retrieval layer that
-# scales to zero between customer demos instead of an always-on vector DB.
+# Pillars: Performance Efficiency, Cost Optimization, Security.
+
+data "aws_caller_identity" "current" {}
+data "aws_region" "current" {}
+
+locals {
+  account_id          = data.aws_caller_identity.current.account_id
+  embedding_model_arn = "arn:aws:bedrock:${data.aws_region.current.region}::foundation-model/amazon.titan-embed-text-v2:0"
+}
+
+# --- Source documents ---------------------------------------------------------
 
 resource "aws_s3_bucket" "documents" {
-  bucket = "${var.name_prefix}-source-documents"
-  tags   = var.tags
+  bucket        = "${var.name_prefix}-docs-${local.account_id}"
+  force_destroy = var.force_destroy
 }
 
 resource "aws_s3_bucket_versioning" "documents" {
   bucket = aws_s3_bucket.documents.id
+
   versioning_configuration {
     status = "Enabled"
   }
@@ -16,6 +26,7 @@ resource "aws_s3_bucket_versioning" "documents" {
 
 resource "aws_s3_bucket_server_side_encryption_configuration" "documents" {
   bucket = aws_s3_bucket.documents.id
+
   rule {
     apply_server_side_encryption_by_default {
       sse_algorithm = "aws:kms"
@@ -32,43 +43,46 @@ resource "aws_s3_bucket_public_access_block" "documents" {
   restrict_public_buckets = true
 }
 
-# OpenSearch Serverless vector collection backs the Bedrock Knowledge Base.
-# Serverless keeps the Performance Efficiency / Cost Optimization trade-off honest
-# for a PoV: no cluster to size before the first real workload is known.
-resource "aws_opensearchserverless_security_policy" "encryption" {
-  name = "${var.name_prefix}-enc-policy"
-  type = "encryption"
+resource "aws_s3_bucket_policy" "tls_only" {
+  bucket = aws_s3_bucket.documents.id
+
   policy = jsonencode({
-    Rules = [{
-      ResourceType = "collection"
-      Resource     = ["collection/${var.name_prefix}-vectors"]
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "DenyInsecureTransport"
+      Effect    = "Deny"
+      Principal = "*"
+      Action    = "s3:*"
+      Resource  = [aws_s3_bucket.documents.arn, "${aws_s3_bucket.documents.arn}/*"]
+      Condition = { Bool = { "aws:SecureTransport" = "false" } }
     }]
-    AWSOwnedKey = true
   })
+
+  depends_on = [aws_s3_bucket_public_access_block.documents]
 }
 
-resource "aws_opensearchserverless_security_policy" "network" {
-  name = "${var.name_prefix}-net-policy"
-  type = "network"
-  policy = jsonencode([{
-    Rules = [{
-      ResourceType = "collection"
-      Resource     = ["collection/${var.name_prefix}-vectors"]
-    }]
-    AllowFromPublic = false
-  }])
+# --- Vector store -------------------------------------------------------------
+
+resource "aws_s3vectors_vector_bucket" "this" {
+  vector_bucket_name = "${var.name_prefix}-vectors-${local.account_id}"
+  force_destroy      = var.force_destroy
 }
 
-resource "aws_opensearchserverless_collection" "vectors" {
-  name = "${var.name_prefix}-vectors"
-  type = "VECTORSEARCH"
-  tags = var.tags
+resource "aws_s3vectors_index" "this" {
+  vector_bucket_name = aws_s3vectors_vector_bucket.this.vector_bucket_name
+  index_name         = "${var.name_prefix}-index"
+  data_type          = "float32"
+  dimension          = 1024 # Titan Text Embeddings V2 default
+  distance_metric    = "cosine"
 
-  depends_on = [
-    aws_opensearchserverless_security_policy.encryption,
-    aws_opensearchserverless_security_policy.network,
-  ]
+  # Bedrock stores the chunk text in metadata. It must be non-filterable or
+  # ingestion exceeds the filterable-metadata size limit.
+  metadata_configuration {
+    non_filterable_metadata_keys = ["AMAZON_BEDROCK_TEXT", "AMAZON_BEDROCK_METADATA"]
+  }
 }
+
+# --- Service role: only this bucket, this index and one embedding model -------
 
 resource "aws_iam_role" "bedrock_kb" {
   name = "${var.name_prefix}-bedrock-kb-role"
@@ -80,16 +94,12 @@ resource "aws_iam_role" "bedrock_kb" {
       Principal = { Service = "bedrock.amazonaws.com" }
       Action    = "sts:AssumeRole"
       Condition = {
-        StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.current.account_id }
+        StringEquals = { "aws:SourceAccount" = local.account_id }
       }
     }]
   })
-
-  tags = var.tags
 }
 
-# Least-privilege: this role can read only this project's document bucket and
-# query only this project's vector collection (Security pillar).
 resource "aws_iam_role_policy" "bedrock_kb" {
   name = "${var.name_prefix}-bedrock-kb-policy"
   role = aws_iam_role.bedrock_kb.id
@@ -104,12 +114,25 @@ resource "aws_iam_role_policy" "bedrock_kb" {
       },
       {
         Effect   = "Allow"
-        Action   = ["aoss:APIAccessAll"]
-        Resource = [aws_opensearchserverless_collection.vectors.arn]
+        Action   = ["bedrock:InvokeModel"]
+        Resource = [local.embedding_model_arn]
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "s3vectors:DeleteVectors",
+          "s3vectors:GetIndex",
+          "s3vectors:GetVectors",
+          "s3vectors:PutVectors",
+          "s3vectors:QueryVectors",
+        ]
+        Resource = [aws_s3vectors_index.this.index_arn]
       }
     ]
   })
 }
+
+# --- Knowledge Base -----------------------------------------------------------
 
 resource "aws_bedrockagent_knowledge_base" "this" {
   name     = "${var.name_prefix}-kb"
@@ -117,25 +140,21 @@ resource "aws_bedrockagent_knowledge_base" "this" {
 
   knowledge_base_configuration {
     type = "VECTOR"
+
     vector_knowledge_base_configuration {
-      embedding_model_arn = "arn:aws:bedrock:${data.aws_region.current.name}::foundation-model/amazon.titan-embed-text-v2:0"
+      embedding_model_arn = local.embedding_model_arn
     }
   }
 
   storage_configuration {
-    type = "OPENSEARCH_SERVERLESS"
-    opensearch_serverless_configuration {
-      collection_arn    = aws_opensearchserverless_collection.vectors.arn
-      vector_index_name = "${var.name_prefix}-index"
-      field_mapping {
-        vector_field   = "embedding"
-        text_field     = "text"
-        metadata_field = "metadata"
-      }
+    type = "S3_VECTORS"
+
+    s3_vectors_configuration {
+      index_arn = aws_s3vectors_index.this.index_arn
     }
   }
 
-  tags = var.tags
+  depends_on = [aws_iam_role_policy.bedrock_kb]
 }
 
 resource "aws_bedrockagent_data_source" "documents" {
@@ -144,11 +163,9 @@ resource "aws_bedrockagent_data_source" "documents" {
 
   data_source_configuration {
     type = "S3"
+
     s3_configuration {
       bucket_arn = aws_s3_bucket.documents.arn
     }
   }
 }
-
-data "aws_caller_identity" "current" {}
-data "aws_region" "current" {}

@@ -1,25 +1,20 @@
-"""Starts a Bedrock Knowledge Base ingestion job whenever a document lands in S3.
+"""Start a Bedrock Knowledge Base sync when documents change in S3.
 
-Deployed by Terraform (see ../main.tf). Kept deliberately small: this is the
-automatic-sync half of Operational Excellence — no human has to remember to
-re-sync the knowledge base after uploading a document.
+If a sync is already running, Bedrock raises ConflictException. The error is
+deliberately not caught: Lambda retries asynchronous S3 events, so the change is
+picked up by a later sync, and repeated failures trip the Lambda error alarm.
 """
 import os
 
 import boto3
 
-bedrock_agent = boto3.client("bedrock-agent")
 
-KNOWLEDGE_BASE_ID = os.environ["KNOWLEDGE_BASE_ID"]
-
-
-def lambda_handler(event, context):
-    data_source_id = os.environ.get("DATA_SOURCE_ID")
-    response = bedrock_agent.start_ingestion_job(
-        knowledgeBaseId=KNOWLEDGE_BASE_ID,
-        dataSourceId=data_source_id,
+def lambda_handler(event, context, client=None):
+    client = client or boto3.client("bedrock-agent")
+    response = client.start_ingestion_job(
+        knowledgeBaseId=os.environ["KNOWLEDGE_BASE_ID"],
+        dataSourceId=os.environ["DATA_SOURCE_ID"],
     )
-    return {
-        "statusCode": 200,
-        "ingestionJobId": response["ingestionJob"]["ingestionJobId"],
-    }
+    job_id = response["ingestionJob"]["ingestionJobId"]
+    print(f"Started ingestion job {job_id}")
+    return {"ingestionJobId": job_id}

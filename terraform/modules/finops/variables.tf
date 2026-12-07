@@ -13,8 +13,3 @@ variable "alarm_email" {
 variable "documents_bucket_id" {
   type = string
 }
-
-variable "tags" {
-  type    = map(string)
-  default = {}
-}

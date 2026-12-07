@@ -1,18 +1,11 @@
 # Observability module
-# Pillar: Operational Excellence — you can't run what you can't see. Dashboards
-# and alarms exist before go-live, not after the first incident.
-
-resource "aws_cloudwatch_log_group" "app" {
-  name              = "/genai/${var.name_prefix}/app"
-  retention_in_days = 30
-  tags              = var.tags
-}
+# Pillar: Operational Excellence. Alarms exist before go-live.
 
 resource "aws_sns_topic" "alarms" {
   name = "${var.name_prefix}-alarms"
-  tags = var.tags
 }
 
+# AWS emails a confirmation link; nothing is delivered until it is clicked.
 resource "aws_sns_topic_subscription" "email" {
   topic_arn = aws_sns_topic.alarms.arn
   protocol  = "email"
@@ -21,49 +14,71 @@ resource "aws_sns_topic_subscription" "email" {
 
 resource "aws_cloudwatch_metric_alarm" "bedrock_throttles" {
   alarm_name          = "${var.name_prefix}-bedrock-throttles"
+  alarm_description   = "Bedrock is throttling model requests. Check quotas."
+  namespace           = "AWS/Bedrock"
+  metric_name         = "InvocationThrottles"
+  dimensions          = { ModelId = var.inference_profile_id }
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 5
   comparison_operator = "GreaterThanThreshold"
-  evaluation_periods   = 1
-  metric_name          = "ThrottlingCount"
-  namespace            = "AWS/Bedrock"
-  period               = 300
-  statistic            = "Sum"
-  threshold            = 5
-  alarm_description    = "Bedrock Runtime is throttling requests — check provisioned throughput vs. on-demand capacity."
-  alarm_actions        = [aws_sns_topic.alarms.arn]
-  tags                 = var.tags
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alarms.arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "ingestion_errors" {
+  alarm_name          = "${var.name_prefix}-ingestion-errors"
+  alarm_description   = "The Knowledge Base sync Lambda is failing."
+  namespace           = "AWS/Lambda"
+  metric_name         = "Errors"
+  dimensions          = { FunctionName = var.lambda_function_name }
+  statistic           = "Sum"
+  period              = 900
+  evaluation_periods  = 1
+  threshold           = 2
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alarms.arn]
 }
 
 resource "aws_cloudwatch_dashboard" "this" {
-  dashboard_name = "${var.name_prefix}-genai-dashboard"
+  dashboard_name = "${var.name_prefix}-genai"
 
   dashboard_body = jsonencode({
     widgets = [
       {
-        type   = "metric"
-        x      = 0
-        y      = 0
-        width  = 12
-        height = 6
+        type = "metric", x = 0, y = 0, width = 8, height = 6
         properties = {
-          title   = "Bedrock invocations & latency"
-          metrics = [["AWS/Bedrock", "Invocations"], ["AWS/Bedrock", "InvocationLatency"]]
-          period  = 300
-          stat    = "Average"
-          region  = "us-east-1"
+          title  = "Model invocations"
+          region = var.aws_region
+          stat   = "Sum"
+          period = 300
+          metrics = [
+            ["AWS/Bedrock", "Invocations", "ModelId", var.inference_profile_id],
+            ["AWS/Bedrock", "InvocationThrottles", "ModelId", var.inference_profile_id],
+          ]
         }
       },
       {
-        type   = "metric"
-        x      = 12
-        y      = 0
-        width  = 12
-        height = 6
+        type = "metric", x = 8, y = 0, width = 8, height = 6
         properties = {
-          title   = "Guardrail interventions (blocked/anonymized)"
-          metrics = [["AWS/Bedrock/Guardrails", "InterventionCount"]]
+          title   = "Model latency (ms)"
+          region  = var.aws_region
+          stat    = "Average"
           period  = 300
-          stat    = "Sum"
-          region  = "us-east-1"
+          metrics = [["AWS/Bedrock", "InvocationLatency", "ModelId", var.inference_profile_id]]
+        }
+      },
+      {
+        type = "metric", x = 16, y = 0, width = 8, height = 6
+        properties = {
+          title  = "Guardrail interventions"
+          region = var.aws_region
+          metrics = [[{
+            expression = "SEARCH('{AWS/Bedrock/Guardrails,Operation} MetricName=\"InvocationsIntervened\"', 'Sum', 300)"
+            id         = "interventions"
+          }]]
         }
       }
     ]

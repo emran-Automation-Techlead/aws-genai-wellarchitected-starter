@@ -1,19 +1,24 @@
 output "knowledge_base_id" {
-  description = "Bedrock Knowledge Base ID — export this and read it from the app layer."
+  description = "Export as KNOWLEDGE_BASE_ID."
   value       = module.knowledge_base.knowledge_base_id
 }
 
-output "documents_bucket_name" {
-  description = "S3 bucket where source documents are uploaded for ingestion."
-  value       = module.knowledge_base.documents_bucket_id
+output "model_arn" {
+  description = "Export as BEDROCK_MODEL_ARN."
+  value       = local.model_arn
 }
 
 output "guardrail_id" {
-  description = "Bedrock Guardrail ID applied to every RetrieveAndGenerate call."
+  description = "Export as GUARDRAIL_ID."
   value       = module.guardrails.guardrail_id
 }
 
-output "monthly_budget_usd" {
-  description = "Configured monthly cost ceiling for this workload."
-  value       = var.monthly_budget_usd
+output "guardrail_version" {
+  description = "Export as GUARDRAIL_VERSION."
+  value       = module.guardrails.guardrail_version
+}
+
+output "documents_bucket_name" {
+  description = "Upload source documents here."
+  value       = module.knowledge_base.documents_bucket_id
 }

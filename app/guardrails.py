@@ -1,11 +1,9 @@
-"""Client-side guardrail checks that mirror the Bedrock Guardrail in
-terraform/modules/guardrails.
+"""Simplified local guardrail checks.
 
-These run in BOTH live mode (as a second, defense-in-depth layer after the
-Bedrock Guardrail already ran) and offline-demo mode (where there is no live
-Bedrock Guardrail to call at all) — the point is that the safety behavior is
-identical in both, so a reviewer can evaluate guardrail logic without needing
-AWS credentials in front of them.
+They stand in for the Bedrock Guardrail (terraform/modules/guardrails) in the
+offline demo. They are pattern and word-overlap heuristics, not the trained
+classifiers Bedrock uses. Live mode relies on the Bedrock Guardrail and reuses
+only the input screen and PII redaction as a second layer.
 """
 from __future__ import annotations
 

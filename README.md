@@ -1,98 +1,124 @@
 # AWS GenAI Well-Architected Starter
 
-A reference architecture and working proof-of-value for standing up an enterprise
-**Amazon Bedrock RAG assistant** on AWS, designed around the **AWS Well-Architected
-Framework** rather than bolted on after the fact. Built for the kind of engagement an
-AWS Partner runs every week: a customer has documents, a compliance requirement and a
-business case to prove — this repo is the day-one architecture and the day-one demo.
+[![CI](https://github.com/emran-Automation-Techlead/aws-genai-wellarchitected-starter/actions/workflows/ci.yml/badge.svg)](https://github.com/emran-Automation-Techlead/aws-genai-wellarchitected-starter/actions/workflows/ci.yml)
 
-Every piece of infrastructure is annotated with *which* Well-Architected pillar it
-exists for, so the repo doubles as a technical-discovery artifact: walk a customer
-through `docs/well-architected-mapping.md` on a whiteboard, then run the demo in
-`app/` to show it working, in the same session.
+A reference architecture for an **Amazon Bedrock retrieval-augmented generation (RAG)
+assistant**, written in Terraform and Python and designed around the AWS
+Well-Architected Framework. It answers questions from your own documents, cites its
+sources, and declines to answer when it has no evidence.
 
-> Built with [Claude Code](https://claude.com/claude-code) end-to-end — architecture,
-> Terraform, application code and tests were all stood up and iterated through
-> AI-assisted "vibe coding," the same workflow this is meant to demonstrate.
+![Architecture overview](docs/images/architecture.svg)
 
-## What this is
+## Highlights
 
-A small, opinionated reference platform, not a toy chatbot:
+| Area | What is in the repo |
+| --- | --- |
+| RAG | Bedrock Knowledge Base, Titan Text Embeddings V2, Amazon S3 Vectors, `RetrieveAndGenerate` |
+| Safety | Bedrock Guardrail (prompt attacks, PII, denied topics, grounding), citation requirement, abstention |
+| Security | Least-privilege IAM, KMS encryption, TLS-only bucket policy, public access blocked, optional private endpoint |
+| Operations | Event-driven re-indexing, CloudWatch dashboard, throttling and sync-failure alarms |
+| Cost | No always-on compute by default, budget alerts, S3 lifecycle rules |
+| Quality | 11 Python tests, mocked Terraform plan tests, CI on every push |
 
-- **Retrieval-augmented generation on Amazon Bedrock** — a Knowledge Base backed by
-  an OpenSearch Serverless vector collection, queried through `bedrock-runtime`'s
-  `RetrieveAndGenerate` API, with a Bedrock Guardrail attached for grounding,
-  PII redaction and denied-topic filtering.
-- **Infrastructure as code (Terraform)** for every AWS resource: networking,
-  ingestion, the knowledge base, guardrails, observability and cost controls —
-  each its own module, each with a one-line comment on the Well-Architected pillar
-  it serves.
-- **A runnable proof-of-value app** (`app/bedrock_rag_agent.py`) that works two ways:
-  - **Live mode** — talks to real Bedrock APIs when AWS credentials are present.
-  - **Offline demo mode** — a local, credential-free fallback (same interface, a
-    stubbed retriever + model) so the architecture and guardrail logic can be
-    demoed, reviewed or unit-tested without an AWS account in front of you —
-    exactly the constraint of a first customer call before a sandbox account exists.
-- **An evaluation harness** (`app/eval/offline_tests.py`) — grounding checks,
-  abstention-on-weak-evidence, and a prompt-injection screen, run as part of CI.
-- **A FinOps module** — budget alarms, Bedrock on-demand vs. provisioned-throughput
-  cost notes, and S3/OpenSearch lifecycle rules, because "cost" in Well-Architected
-  is a design input, not an afterthought.
+## Project status
 
-## Repository layout
+| Checked automatically in CI | Not yet done |
+| --- | --- |
+| Offline demo and tests | Deployment to a real AWS account |
+| AWS request shapes, validated against botocore's API models | Live answers from a real model |
+| `terraform fmt`, `validate`, and a plan with a mocked provider | Measured quality, latency or cost |
 
-```
-terraform/
-  main.tf                   # root module: wires the sub-modules together
-  variables.tf / outputs.tf
-  modules/
-    networking/              # VPC, private subnets, VPC endpoints (Reliability, Security)
-    knowledge_base/           # S3 data source, OpenSearch Serverless, Bedrock Knowledge Base (Performance Efficiency)
-    ingestion/                # Lambda ingestion + sync pipeline (Operational Excellence)
-    guardrails/               # Bedrock Guardrail config: PII, denied topics, grounding (Security, Responsible AI)
-    observability/            # CloudWatch dashboards, alarms, OpenTelemetry tracing (Operational Excellence)
-    finops/                   # Budgets, cost alarms, lifecycle policies (Cost Optimization)
-app/
-  bedrock_rag_agent.py        # the RAG agent: live Bedrock client or offline stub
-  guardrails.py                # client-side grounding/abstention/PII checks, mirrors the Bedrock Guardrail
-  eval/offline_tests.py        # pytest suite: grounding, abstention, injection screening
-  requirements.txt
-docs/
-  well-architected-mapping.md  # every resource/decision mapped to a pillar, for discovery workshops
-  discovery-to-pov-workflow.md # how this repo is meant to be used in a customer engagement
-architecture/
-  architecture-diagram.md      # Mermaid diagram of the full data + request flow
-```
+This is a proof-of-value starter, not a production system.
+See [limitations](#limitations).
 
-## Quickstart (offline demo mode — no AWS account needed)
+## How a question is answered
+
+![Query flow](docs/images/query-flow.svg)
+
+## How documents get indexed
+
+![Ingestion flow](docs/images/ingestion-flow.svg)
+
+## Try it without an AWS account
+
+Requires Python 3.10 or later.
 
 ```bash
-cd app
-pip install -r requirements.txt
-python bedrock_rag_agent.py --mode offline --query "What is our data retention policy?"
+pip install -r requirements-dev.txt
+python app/bedrock_rag_agent.py --mode offline --query "What is our data retention policy?"
+python app/bedrock_rag_agent.py --mode offline --query "What is the capital of France?"   # abstains, exit code 1
+python -m pytest
 ```
 
-## Quickstart (live mode — against a real Bedrock Knowledge Base)
+![Offline and live modes](docs/images/modes.svg)
+
+## Deploy to AWS
+
+> This creates billable resources. Requires Terraform 1.7 or later, AWS credentials,
+> and access to the Titan embedding model and your chosen Claude model in Bedrock.
 
 ```bash
 cd terraform
 terraform init
-terraform plan -var="project_name=genai-poc" -var="aws_region=us-east-1"
-terraform apply
-
-cd ../app
-export KNOWLEDGE_BASE_ID=$(terraform -chdir=../terraform output -raw knowledge_base_id)
-python bedrock_rag_agent.py --mode live --query "What is our data retention policy?"
+terraform apply -var="alarm_email=you@example.com" -var="force_destroy=true"
 ```
 
-## Why this exists
+Confirm the SNS subscription email, upload a document, and wait for the sync to finish:
 
-Built as a portfolio project for Applied AI Engineer / AWS Solutions Architect roles
-at AWS Partners — to show a design that starts from the Well-Architected Framework,
-not one that gets a Well-Architected review bolted on afterward, and a workflow
-(Claude Code, fast iteration, a runnable demo before the AWS account even exists)
-built for getting a customer to a business case quickly.
+```bash
+aws s3 cp ../my-policy.pdf "s3://$(terraform output -raw documents_bucket_name)/"
+```
 
-## License
+Then ask a question:
 
-MIT — see `LICENSE`.
+```bash
+export KNOWLEDGE_BASE_ID=$(terraform output -raw knowledge_base_id)
+export BEDROCK_MODEL_ARN=$(terraform output -raw model_arn)
+export GUARDRAIL_ID=$(terraform output -raw guardrail_id)
+export GUARDRAIL_VERSION=$(terraform output -raw guardrail_version)
+python ../app/bedrock_rag_agent.py --mode live --query "How long do we keep documents?"
+```
+
+Remove everything with `terraform destroy -var="alarm_email=you@example.com"`.
+
+## Repository layout
+
+```
+app/                      CLI agent (offline and live modes) and local guardrail checks
+terraform/
+  main.tf                 wires the modules together
+  modules/
+    knowledge_base/       S3 documents, S3 Vectors index, Bedrock Knowledge Base, IAM
+    ingestion/            Lambda that re-syncs the index when documents change
+    guardrails/           Bedrock Guardrail and published version
+    observability/        CloudWatch dashboard, alarms, SNS
+    finops/               AWS Budget and S3 lifecycle rules
+    networking/           optional VPC and Bedrock interface endpoint
+  tests/                  plan tests with a mocked AWS provider
+tests/                    Python tests
+docs/                     design decisions, Well-Architected mapping, engagement workflow
+```
+
+## Documentation
+
+- [Design decisions and trade-offs](docs/design-decisions.md)
+- [Well-Architected mapping](docs/well-architected-mapping.md)
+- [From discovery workshop to proof of value](docs/discovery-to-pov-workflow.md)
+
+## Limitations
+
+- Not yet deployed to a live account, so IAM permissions, service quotas and model
+  compatibility are unproven at runtime.
+- No API or web front end; the interface is a command-line program.
+- Offline mode uses keyword matching over three sample documents. It demonstrates
+  control flow, not answer quality.
+- The local prompt-injection screen is a short phrase list and easy to bypass; the
+  Bedrock Guardrail is the real control.
+- Every user can retrieve every document. There is no per-user access filtering.
+- Terraform state is local. A team needs a remote backend with locking.
+- The AWS Budget covers the whole account, not only this project.
+
+## About
+
+A portfolio project by Mohammed Imran Ali, built with AI assistance
+([Claude Code](https://claude.com/claude-code)). MIT licensed, see `LICENSE`.

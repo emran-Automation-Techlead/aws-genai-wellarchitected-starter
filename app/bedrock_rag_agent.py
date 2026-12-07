@@ -6,7 +6,8 @@ logic demoed before a real AWS account/Bedrock Knowledge Base exists:
 
     --mode live     Calls real Bedrock APIs (bedrock-agent-runtime
                      RetrieveAndGenerate) against the Knowledge Base built by
-                     ../terraform. Needs AWS credentials + KNOWLEDGE_BASE_ID.
+                     ../terraform. Needs AWS credentials and the four
+                     settings listed in LIVE_SETTINGS.
 
     --mode offline  No AWS credentials needed. A tiny local corpus + a stubbed
                      "model" stand in for Bedrock, so the retrieval, guardrail
@@ -24,7 +25,7 @@ import os
 import sys
 from dataclasses import dataclass, field
 
-from guardrails import check_grounding, screen_prompt_injection
+from guardrails import check_grounding, redact_pii, screen_prompt_injection
 
 # --- A tiny local "knowledge base" for offline-demo mode. In live mode this is
 # --- replaced entirely by the Bedrock Knowledge Base built in terraform/.
@@ -34,9 +35,8 @@ OFFLINE_CORPUS = [
         "text": (
             "Our data retention policy: customer documents ingested for "
             "retrieval-augmented generation are retained in S3 Standard for 90 "
-            "days, transitioned to S3 Standard-IA for the next 275 days, then "
-            "moved to S3 Glacier. Non-current object versions expire after 180 "
-            "days under the same retention policy."
+            "days, then moved to S3 Standard-IA. Non-current object versions "
+            "expire after 180 days under the same retention policy."
         ),
     },
     {
@@ -87,7 +87,7 @@ def _significant_tokens(text: str) -> set[str]:
 
 def retrieve_offline(query: str, top_k: int = 2) -> RetrievalResult:
     """Deliberately simple keyword overlap retriever — a stand-in for the real
-    OpenSearch Serverless vector search used in live mode. Stopwords are
+    S3 Vectors search used in live mode. Stopwords are
     excluded and a minimum significant-token overlap is required, so an
     off-topic query (e.g. "capital of France") correctly retrieves nothing and
     the agent abstains, instead of matching on filler words. Enough to demo
@@ -120,69 +120,79 @@ def generate_offline(query: str, retrieval: RetrievalResult) -> str:
     return retrieval.chunks[0]
 
 
-def retrieve_and_generate_live(query: str, knowledge_base_id: str, guardrail_id: str | None = None):
-    """Calls the real Bedrock Agent Runtime RetrieveAndGenerate API against the
-    Knowledge Base provisioned by ../terraform. Requires AWS credentials.
-    """
-    import boto3  # imported lazily so offline mode never needs boto3 installed
+LIVE_SETTINGS = ("KNOWLEDGE_BASE_ID", "BEDROCK_MODEL_ARN", "GUARDRAIL_ID", "GUARDRAIL_VERSION")
 
-    client = boto3.client("bedrock-agent-runtime")
 
-    request = {
-        "input": {"text": query},
-        "retrieveAndGenerateConfiguration": {
+def retrieve_and_generate_live(query: str, settings: dict, client=None) -> dict:
+    """Call Bedrock RetrieveAndGenerate with the guardrail attached."""
+    if client is None:
+        import boto3  # imported lazily so offline mode never needs boto3
+
+        client = boto3.client("bedrock-agent-runtime")
+
+    response = client.retrieve_and_generate(
+        input={"text": query},
+        retrieveAndGenerateConfiguration={
             "type": "KNOWLEDGE_BASE",
             "knowledgeBaseConfiguration": {
-                "knowledgeBaseId": knowledge_base_id,
-                "modelArn": os.environ.get(
-                    "BEDROCK_MODEL_ARN",
-                    "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-sonnet-20241022-v2:0",
-                ),
+                "knowledgeBaseId": settings["KNOWLEDGE_BASE_ID"],
+                "modelArn": settings["BEDROCK_MODEL_ARN"],
+                "generationConfiguration": {
+                    "guardrailConfiguration": {
+                        "guardrailId": settings["GUARDRAIL_ID"],
+                        "guardrailVersion": settings["GUARDRAIL_VERSION"],
+                    }
+                },
             },
         },
+    )
+
+    sources = []
+    for citation in response.get("citations", []):
+        for reference in citation.get("retrievedReferences", []):
+            uri = reference.get("location", {}).get("s3Location", {}).get("uri")
+            if uri and uri not in sources:
+                sources.append(uri)
+
+    return {
+        "answer": response["output"]["text"],
+        "sources": sources,
+        "intervened": response.get("guardrailAction") == "INTERVENED",
     }
-    if guardrail_id:
-        request["retrieveAndGenerateConfiguration"]["knowledgeBaseConfiguration"][
-            "generationConfiguration"
-        ] = {"guardrailConfiguration": {"guardrailId": guardrail_id, "guardrailVersion": "DRAFT"}}
-
-    response = client.retrieve_and_generate(**request)
-    answer = response["output"]["text"]
-    chunks = [
-        citation["retrievedReferences"][0]["content"]["text"]
-        for citation in response.get("citations", [])
-        if citation.get("retrievedReferences")
-    ]
-    return answer, chunks
 
 
-def answer_query(query: str, mode: str) -> dict:
+def _answer_live(query: str, client=None) -> dict:
+    settings = {name: os.environ.get(name) for name in LIVE_SETTINGS}
+    missing = [name for name, value in settings.items() if not value]
+    if missing:
+        raise SystemExit(
+            f"Missing {', '.join(missing)}. Set them from the Terraform outputs, "
+            "or use --mode offline to demo without AWS."
+        )
+
+    result = retrieve_and_generate_live(query, settings, client)
+    # Grounding is scored by the Bedrock Guardrail. A word-overlap check would
+    # reject correct answers that are simply worded differently from the source.
+    if result["intervened"]:
+        return {"answer": None, "reason": "Blocked by the Bedrock Guardrail.", "sources": result["sources"]}
+    if not result["sources"]:
+        return {"answer": None, "reason": "Abstained: the answer cites no source document.", "sources": []}
+    return {"answer": redact_pii(result["answer"]), "reason": None, "sources": result["sources"]}
+
+
+def answer_query(query: str, mode: str, client=None) -> dict:
     screen = screen_prompt_injection(query)
     if not screen.allowed:
         return {"answer": None, "reason": screen.reason, "sources": []}
 
-    if mode == "offline":
-        retrieval = retrieve_offline(query)
-        raw_answer = generate_offline(query, retrieval)
-        sources = retrieval.sources
-        chunks = retrieval.chunks
-    else:
-        knowledge_base_id = os.environ.get("KNOWLEDGE_BASE_ID")
-        if not knowledge_base_id:
-            raise SystemExit(
-                "KNOWLEDGE_BASE_ID is not set. Run `terraform apply` in ../terraform "
-                "and export the output, or use --mode offline to demo without AWS."
-            )
-        raw_answer, chunks = retrieve_and_generate_live(
-            query, knowledge_base_id, os.environ.get("GUARDRAIL_ID")
-        )
-        sources = [f"chunk-{i}" for i in range(len(chunks))]
+    if mode == "live":
+        return _answer_live(query, client)
 
-    grounding = check_grounding(raw_answer, chunks)
+    retrieval = retrieve_offline(query)
+    grounding = check_grounding(generate_offline(query, retrieval), retrieval.chunks)
     if not grounding.allowed:
-        return {"answer": None, "reason": grounding.reason, "sources": sources}
-
-    return {"answer": grounding.redacted_text, "reason": None, "sources": sources}
+        return {"answer": None, "reason": grounding.reason, "sources": retrieval.sources}
+    return {"answer": grounding.redacted_text, "reason": None, "sources": retrieval.sources}
 
 
 def main() -> None:

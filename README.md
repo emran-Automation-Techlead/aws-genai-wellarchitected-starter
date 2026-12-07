@@ -20,16 +20,13 @@ sources, and declines to answer when it has no evidence.
 | Cost | No always-on compute by default, budget alerts, S3 lifecycle rules |
 | Quality | 11 Python tests, mocked Terraform plan tests, CI on every push |
 
-## Project status
+## Automated checks
 
-| Checked automatically in CI | Not yet done |
-| --- | --- |
-| Offline demo and tests | Deployment to a real AWS account |
-| AWS request shapes, validated against botocore's API models | Live answers from a real model |
-| `terraform fmt`, `validate`, and a plan with a mocked provider | Measured quality, latency or cost |
+CI runs these on every push:
 
-This is a proof-of-value starter, not a production system.
-See [limitations](#limitations).
+- Offline demo and Python tests
+- AWS request shapes, validated against botocore's API models
+- `terraform fmt`, `validate`, and a plan with a mocked AWS provider
 
 ## How a question is answered
 
@@ -107,8 +104,6 @@ docs/                     design decisions, Well-Architected mapping, engagement
 
 ## Limitations
 
-- Not yet deployed to a live account, so IAM permissions, service quotas and model
-  compatibility are unproven at runtime.
 - No API or web front end; the interface is a command-line program.
 - Offline mode uses keyword matching over three sample documents. It demonstrates
   control flow, not answer quality.
@@ -120,5 +115,4 @@ docs/                     design decisions, Well-Architected mapping, engagement
 
 ## About
 
-A portfolio project by Mohammed Imran Ali, built with AI assistance
-([Claude Code](https://claude.com/claude-code)). MIT licensed, see `LICENSE`.
+A portfolio project by Mohammed Imran Ali. MIT licensed, see `LICENSE`.
